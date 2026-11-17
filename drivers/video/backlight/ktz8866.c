@@ -6,12 +6,14 @@
  */
 
 #include <linux/backlight.h>
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/regmap.h>
+#include <linux/regulator/consumer.h>
 
 #define DEFAULT_BRIGHTNESS 1500
 #define MAX_BRIGHTNESS 2047
@@ -47,6 +49,10 @@ struct ktz8866 {
 	struct i2c_client *client;
 	struct regmap *regmap;
 	bool led_on;
+	u32 off_delay_ms;
+	struct regulator_bulk_data supplies[2];
+	bool supplies_on;
+	u32 *levels;
 	struct gpio_desc *enable_gpio;
 };
 
@@ -73,19 +79,53 @@ static int ktz8866_backlight_update_status(struct backlight_device *backlight_de
 	struct ktz8866 *ktz = bl_get_data(backlight_dev);
 	unsigned int brightness = backlight_get_brightness(backlight_dev);
 
-	if (!ktz->led_on && brightness > 0) {
-		ktz8866_update_bits(ktz, BL_EN, BL_EN_BIT, BL_EN_BIT);
-		ktz->led_on = true;
-	} else if (brightness == 0) {
-		ktz8866_update_bits(ktz, BL_EN, BL_EN_BIT, 0);
-		ktz->led_on = false;
+	bool power_on;
+	int ret;
+
+	if (ktz->levels)
+		brightness = ktz->levels[brightness];
+	power_on = brightness && !ktz->supplies_on;
+
+	if (power_on) {
+		ret = regulator_bulk_enable(ARRAY_SIZE(ktz->supplies), ktz->supplies);
+		if (ret)
+			return ret;
+		ktz->supplies_on = true;
 	}
 
-	/* Set brightness */
-	ktz8866_write(ktz, BL_BRT_LSB, brightness & 0x7);
-	ktz8866_write(ktz, BL_BRT_MSB, (brightness >> 3) & 0xFF);
+	if (!brightness) {
+		ret = ktz8866_update_bits(ktz, BL_EN, BL_EN_BIT, 0);
+		if (ret)
+			goto error;
+		if (ktz->led_on && ktz->off_delay_ms)
+			msleep(ktz->off_delay_ms);
+	}
+
+	ret = ktz8866_write(ktz, BL_BRT_LSB, brightness & 0x7);
+	if (ret)
+		goto error;
+	ret = ktz8866_write(ktz, BL_BRT_MSB, (brightness >> 3) & 0xFF);
+	if (ret)
+		goto error;
+
+	if (brightness) {
+		ret = ktz8866_update_bits(ktz, BL_EN, BL_EN_BIT, BL_EN_BIT);
+		if (ret)
+			goto error;
+	}
+	ktz->led_on = brightness > 0;
+	if (!brightness && ktz->supplies_on) {
+		ret = regulator_bulk_disable(ARRAY_SIZE(ktz->supplies), ktz->supplies);
+		if (ret)
+			return ret;
+		ktz->supplies_on = false;
+	}
 
 	return 0;
+error:
+	if (power_on && !regulator_bulk_disable(ARRAY_SIZE(ktz->supplies), ktz->supplies))
+		ktz->supplies_on = false;
+	return ret;
 }
 
 static const struct backlight_ops ktz8866_backlight_ops = {
@@ -93,35 +133,45 @@ static const struct backlight_ops ktz8866_backlight_ops = {
 	.update_status = ktz8866_backlight_update_status,
 };
 
-static void ktz8866_init(struct ktz8866 *ktz)
+static int ktz8866_init(struct ktz8866 *ktz)
 {
-	unsigned int val = 0;
+	struct device_node *np = ktz->client->dev.of_node;
+	unsigned int val;
+	int ret;
 
-	if (!of_property_read_u32(ktz->client->dev.of_node, "current-num-sinks", &val))
-		ktz8866_write(ktz, BL_EN, BIT(val) - 1);
-	else
-		/* Enable all 6 current sinks if the number of current sinks isn't specified. */
-		ktz8866_write(ktz, BL_EN, BIT(6) - 1);
+	if (of_property_read_u32(np, "current-num-sinks", &val))
+		val = 6;
+	if (val < 1 || val > 6)
+		return -EINVAL;
+	ret = ktz8866_write(ktz, BL_EN, BIT(val) - 1);
+	if (ret)
+		return ret;
 
-	if (!of_property_read_u32(ktz->client->dev.of_node, "kinetic,current-ramp-delay-ms", &val)) {
+	if (!of_property_read_u32(np, "kinetic,current-ramp-delay-ms", &val)) {
+		if (!val || val > 640)
+			return -EINVAL;
 		if (val <= 128)
-			ktz8866_write(ktz, BL_CFG2, BIT(7) | (ilog2(val) << 3) | PWM_HYST);
+			val = BIT(7) | (ilog2(val) << 3) | PWM_HYST;
 		else
-			ktz8866_write(ktz, BL_CFG2, BIT(7) | ((5 + val / 64) << 3) | PWM_HYST);
+			val = BIT(7) | ((5 + val / 64) << 3) | PWM_HYST;
+		ret = ktz8866_write(ktz, BL_CFG2, val);
+		if (ret)
+			return ret;
 	}
 
-	if (!of_property_read_u32(ktz->client->dev.of_node, "kinetic,led-enable-ramp-delay-ms", &val)) {
-		if (val == 0)
-			ktz8866_write(ktz, BL_DIMMING, 0);
-		else {
-			unsigned int ramp_off_time = ilog2(val) + 1;
-			unsigned int ramp_on_time = ramp_off_time << 4;
-			ktz8866_write(ktz, BL_DIMMING, ramp_on_time | ramp_off_time);
-		}
+	if (!of_property_read_u32(np, "kinetic,led-enable-ramp-delay-ms", &val)) {
+		if (val > 16384)
+			return -EINVAL;
+		val = val ? ((ilog2(val) + 1) << 4) | (ilog2(val) + 1) : 0;
+		ret = ktz8866_write(ktz, BL_DIMMING, val);
+		if (ret)
+			return ret;
 	}
 
-	if (of_property_read_bool(ktz->client->dev.of_node, "kinetic,enable-lcd-bias"))
-		ktz8866_write(ktz, LCD_BIAS_CFG1, LCD_BIAS_EN);
+	if (of_property_read_bool(np, "kinetic,enable-lcd-bias"))
+		return ktz8866_write(ktz, LCD_BIAS_CFG1, LCD_BIAS_EN);
+
+	return 0;
 }
 
 static int ktz8866_probe(struct i2c_client *client)
@@ -130,22 +180,27 @@ static int ktz8866_probe(struct i2c_client *client)
 	struct backlight_properties props;
 	struct ktz8866 *ktz;
 	int ret = 0;
+	int count, i;
+	u32 default_brightness;
 
 	ktz = devm_kzalloc(&client->dev, sizeof(*ktz), GFP_KERNEL);
 	if (!ktz)
 		return -ENOMEM;
+
+	of_property_read_u32(client->dev.of_node, "kinetic,led-off-delay-ms",
+			     &ktz->off_delay_ms);
 
 	ktz->client = client;
 	ktz->regmap = devm_regmap_init_i2c(client, &ktz8866_regmap_config);
 	if (IS_ERR(ktz->regmap))
 		return dev_err_probe(&client->dev, PTR_ERR(ktz->regmap), "failed to init regmap\n");
 
-	ret = devm_regulator_get_enable(&client->dev, "vddpos");
+	ktz->supplies[0].supply = "vddpos";
+	ktz->supplies[1].supply = "vddneg";
+	ret = devm_regulator_bulk_get(&client->dev, ARRAY_SIZE(ktz->supplies),
+				      ktz->supplies);
 	if (ret)
-		return dev_err_probe(&client->dev, ret, "get regulator vddpos failed\n");
-	ret = devm_regulator_get_enable(&client->dev, "vddneg");
-	if (ret)
-		return dev_err_probe(&client->dev, ret, "get regulator vddneg failed\n");
+		return dev_err_probe(&client->dev, ret, "failed to get bias supplies\n");
 
 	ktz->enable_gpio = devm_gpiod_get_optional(&client->dev, "enable", GPIOD_OUT_HIGH);
 	if (IS_ERR(ktz->enable_gpio))
@@ -156,6 +211,32 @@ static int ktz8866_probe(struct i2c_client *client)
 	props.max_brightness = MAX_BRIGHTNESS;
 	props.brightness = DEFAULT_BRIGHTNESS;
 	props.scale = BACKLIGHT_SCALE_LINEAR;
+	if (of_find_property(client->dev.of_node, "brightness-levels", NULL)) {
+		count = of_property_count_u32_elems(client->dev.of_node, "brightness-levels");
+		if (count < 2)
+			return -EINVAL;
+		ktz->levels = devm_kcalloc(&client->dev, count, sizeof(*ktz->levels), GFP_KERNEL);
+		if (!ktz->levels)
+			return -ENOMEM;
+		ret = of_property_read_u32_array(client->dev.of_node, "brightness-levels",
+						ktz->levels, count);
+		if (ret)
+			return ret;
+		for (i = 0; i < count; i++)
+			if (ktz->levels[i] > MAX_BRIGHTNESS)
+				return -EINVAL;
+		if (ktz->levels[0])
+			return -EINVAL;
+		props.max_brightness = count - 1;
+		props.brightness = props.max_brightness / 2;
+		props.scale = BACKLIGHT_SCALE_NON_LINEAR;
+	}
+	if (!of_property_read_u32(client->dev.of_node, "default-brightness-level",
+				  &default_brightness)) {
+		if (default_brightness > props.max_brightness)
+			return -EINVAL;
+		props.brightness = default_brightness;
+	}
 
 	backlight_dev = devm_backlight_device_register(&client->dev, "ktz8866-backlight",
 					&client->dev, ktz, &ktz8866_backlight_ops, &props);
@@ -163,19 +244,23 @@ static int ktz8866_probe(struct i2c_client *client)
 		return dev_err_probe(&client->dev, PTR_ERR(backlight_dev),
 				"failed to register backlight device\n");
 
-	ktz8866_init(ktz);
+	ret = ktz8866_init(ktz);
+	if (ret)
+		return dev_err_probe(&client->dev, ret, "failed to initialize backlight\n");
 
 	i2c_set_clientdata(client, backlight_dev);
-	backlight_update_status(backlight_dev);
-
-	return 0;
+	return backlight_update_status(backlight_dev);
 }
 
 static void ktz8866_remove(struct i2c_client *client)
 {
 	struct backlight_device *backlight_dev = i2c_get_clientdata(client);
+	struct ktz8866 *ktz = bl_get_data(backlight_dev);
+
 	backlight_dev->props.brightness = 0;
 	backlight_update_status(backlight_dev);
+	if (ktz->supplies_on)
+		regulator_bulk_disable(ARRAY_SIZE(ktz->supplies), ktz->supplies);
 }
 
 static const struct i2c_device_id ktz8866_ids[] = {
