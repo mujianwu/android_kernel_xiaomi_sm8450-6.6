@@ -632,7 +632,7 @@ Nanosic_chardev_fops_ioctl(struct file *file, unsigned int cmd, unsigned long ar
  ** */
 static char *
 Nanosic_chardev_devnode(
-    struct device *dev,
+    const struct device *dev,
     umode_t *mode
 )
 {
@@ -742,7 +742,7 @@ Nanosic_chardev_register(void)
     }
 
     /* Step 1.2: Create the class */
-    nanosic_cdev_class = class_create(THIS_MODULE, DRV_TOKEN);
+    nanosic_cdev_class = class_create(DRV_TOKEN);
     if (IS_ERR(nanosic_cdev_class)) {
         ret = PTR_ERR(nanosic_cdev_class);
         nanosic_cdev_class = NULL;

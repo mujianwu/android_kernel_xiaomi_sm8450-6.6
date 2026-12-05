@@ -107,7 +107,7 @@ static int keyboard_check_panel(struct device_node *np)
     return -ENODEV;
 }
 
-static int nanosic_803_probe(struct i2c_client *client, const struct i2c_device_id *id)
+static int nanosic_803_probe(struct i2c_client *client)
 {
     int ret=0;
     struct device_node* of_node;
@@ -144,16 +144,16 @@ static int nanosic_803_probe(struct i2c_client *client, const struct i2c_device_
 
     irq_pin = of_get_named_gpio(of_node, "irq_pin", 0);
     dbgprint(ALERT_LEVEL,"irq_pin=%d,irq_flags=%d\n", irq_pin,irq_flags);
-    reset_pin = of_get_named_gpio_flags(of_node, "reset_pin", 0, NULL);
+    reset_pin = of_get_named_gpio(of_node, "reset_pin", 0);
     dbgprint(ALERT_LEVEL,"reset_pin=%d\n", reset_pin);
-    status_pin = of_get_named_gpio_flags(of_node, "status_pin", 0, NULL);
+    status_pin = of_get_named_gpio(of_node, "status_pin", 0);
     dbgprint(ALERT_LEVEL,"status_pin=%d\n", status_pin);
-    vdd_pin = of_get_named_gpio_flags(of_node, "vdd_pin", 0, NULL);
+    vdd_pin = of_get_named_gpio(of_node, "vdd_pin", 0);
     dbgprint(ALERT_LEVEL,"vdd_pin=%d\n", vdd_pin);
-    sleep_pin = of_get_named_gpio_flags(of_node, "sleep_pin", 0, NULL);
+    sleep_pin = of_get_named_gpio(of_node, "sleep_pin", 0);
     dbgprint(ALERT_LEVEL,"sleep_pin=%d\n", sleep_pin);
-    gpio_hall_n_pin = of_get_named_gpio_flags(of_node, "hall_n_pin", 0, NULL);
-    gpio_hall_s_pin = of_get_named_gpio_flags(of_node, "hall_s_pin", 0, NULL);
+    gpio_hall_n_pin = of_get_named_gpio(of_node, "hall_n_pin", 0);
+    gpio_hall_s_pin = of_get_named_gpio(of_node, "hall_s_pin", 0);
     dbgprint(ALERT_LEVEL,"hall_n_pin=%d,hall_s_pin=%d\n",
              gpio_hall_n_pin, gpio_hall_s_pin);
 
@@ -245,13 +245,13 @@ _err1:
     return ret < 0 ? ret : -ENODEV;
 }
 
-static int nanosic_803_remove(struct i2c_client *client)
+static void nanosic_803_remove(struct i2c_client *client)
 {
     struct nano_i2c_client* I2client=NULL;
 
     dbgprint(ALERT_LEVEL,"remove\n");
     if(initial == false)
-        return 0;
+        return;
     initial = false;
 
     I2client = i2c_get_clientdata(client);
@@ -290,7 +290,7 @@ static int nanosic_803_remove(struct i2c_client *client)
 
     dbgprint(ALERT_LEVEL,"remove nanosic driver\n");
 
-    return 0;
+    return;
 }
 
 static const struct of_device_id nanosic_803_of_match[] = {
