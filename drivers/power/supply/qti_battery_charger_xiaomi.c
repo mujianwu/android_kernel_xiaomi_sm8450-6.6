@@ -827,16 +827,23 @@ static ssize_t pen_mac_show(const struct class *c,
 						battery_class);
 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_XM];
 	int rc;
-	u64 value = 0;
+	u32 low, high;
+	u64 value;
+
 	rc = read_property_id(bcdev, pst, XM_PROP_PEN_MACL);
 	if (rc < 0)
 		return rc;
+	low = pst->prop[XM_PROP_PEN_MACL];
+
 	rc = read_property_id(bcdev, pst, XM_PROP_PEN_MACH);
 	if (rc < 0)
 		return rc;
-	value = pst->prop[XM_PROP_PEN_MACH];
-	value = (value << 32) + pst->prop[XM_PROP_PEN_MACL];
-	return scnprintf(buf, PAGE_SIZE, "%llx", value);
+	high = pst->prop[XM_PROP_PEN_MACH];
+	if (!low || !high || high > U16_MAX)
+		return -ENODATA;
+
+	value = (u64)high << 32 | low;
+	return scnprintf(buf, PAGE_SIZE, "%012llx", value);
 }
 static CLASS_ATTR_RO(pen_mac);
 
@@ -1037,25 +1044,49 @@ static ssize_t wlscharge_control_limit_show(const struct class *c,
 }
 static CLASS_ATTR_RW(wlscharge_control_limit);
 
-#if !defined(CONFIG_WIRELESS_REVERSE_CLOSE)
-static ssize_t reverse_chg_mode_store(const struct class *c,
-					const struct class_attribute *attr,
-					const char *buf, size_t count)
+static ssize_t set_reverse_chg_mode(const struct class *c, int mode, size_t count)
 {
-	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
-						battery_class);
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev, battery_class);
 	int rc;
-	int val;
 
-	if (kstrtoint(buf, 10, &val))
+	mutex_lock(&bcdev->reverse_chg_lock);
+	if (atomic_read(&bcdev->state) == PMIC_GLINK_STATE_DOWN) {
+		rc = -ENOTCONN;
+	} else {
+		rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
+				       XM_PROP_REVERSE_CHG_MODE, mode);
+		if (!rc && atomic_read(&bcdev->state) == PMIC_GLINK_STATE_DOWN)
+			rc = -ENOTCONN;
+		if (!rc)
+			bcdev->boost_mode = mode;
+	}
+	mutex_unlock(&bcdev->reverse_chg_lock);
+
+	return rc < 0 ? rc : count;
+}
+
+static ssize_t reverse_chg_mode_store(const struct class *c,
+				      const struct class_attribute *attr,
+				      const char *buf, size_t count)
+{
+	int mode;
+
+	if (kstrtoint(buf, 10, &mode))
 		return -EINVAL;
 
-	bcdev->boost_mode = val;
-	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
-				XM_PROP_REVERSE_CHG_MODE, val);
-	if (rc < 0)
-		return rc;
-	return count;
+	return set_reverse_chg_mode(c, mode, count);
+}
+
+static ssize_t pen_chg_mode_store(const struct class *c,
+				  const struct class_attribute *attr,
+				  const char *buf, size_t count)
+{
+	int mode;
+
+	if (kstrtoint(buf, 10, &mode) || (mode != 0 && mode != 1))
+		return -EINVAL;
+
+	return set_reverse_chg_mode(c, mode, count);
 }
 
 static ssize_t reverse_chg_mode_show(const struct class *c,
@@ -1064,30 +1095,32 @@ static ssize_t reverse_chg_mode_show(const struct class *c,
 	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
 						battery_class);
 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_XM];
+	u32 mode = 0;
 	int rc;
 
+	mutex_lock(&bcdev->reverse_chg_lock);
 	rc = read_property_id(bcdev, pst, XM_PROP_REVERSE_CHG_MODE);
-	if (rc < 0)
-		goto out;
+	down_read(&bcdev->state_sem);
+	if (!rc && atomic_read(&bcdev->state) == PMIC_GLINK_STATE_DOWN)
+		rc = -ENOTCONN;
+	if (!rc)
+		mode = pst->prop[XM_PROP_REVERSE_CHG_MODE];
 
-	if (bcdev->reverse_chg_flag != pst->prop[XM_PROP_REVERSE_CHG_MODE]) {
-		if (pst->prop[XM_PROP_REVERSE_CHG_MODE]) {
-			pm_stay_awake(bcdev->dev);
-		}
-		else {
-			pm_relax(bcdev->dev);
-		}
-		bcdev->reverse_chg_flag = pst->prop[XM_PROP_REVERSE_CHG_MODE];
+	if (!!mode != bcdev->reverse_chg_active) {
+		if (mode)
+			__pm_stay_awake(bcdev->reverse_chg_ws);
+		else
+			__pm_relax(bcdev->reverse_chg_ws);
+		WRITE_ONCE(bcdev->reverse_chg_active, !!mode);
 	}
+	up_read(&bcdev->state_sem);
+	mutex_unlock(&bcdev->reverse_chg_lock);
 
-	return scnprintf(buf, PAGE_SIZE, "%u", pst->prop[XM_PROP_REVERSE_CHG_MODE]);
-
-out:
-	bcdev->reverse_chg_flag = 0;
-	pm_relax(bcdev->dev);
-	return rc;
+	return rc < 0 ? rc : scnprintf(buf, PAGE_SIZE, "%u", mode);
 }
 static CLASS_ATTR_RW(reverse_chg_mode);
+static struct class_attribute class_attr_pen_chg_mode =
+	__ATTR(pen_chg_mode, 0644, reverse_chg_mode_show, pen_chg_mode_store);
 
 static ssize_t reverse_chg_state_show(const struct class *c,
 					const struct class_attribute *attr, char *buf)
@@ -1104,7 +1137,42 @@ static ssize_t reverse_chg_state_show(const struct class *c,
 	return scnprintf(buf, PAGE_SIZE, "%u", pst->prop[XM_PROP_REVERSE_CHG_STATE]);
 }
 static CLASS_ATTR_RO(reverse_chg_state);
-#endif
+
+/* M81 firmware reports the side pen charger's state via REVERSE_CHG_STATE. */
+static struct class_attribute class_attr_pen_chg_state =
+	__ATTR(pen_chg_state, 0444, reverse_chg_state_show, NULL);
+
+static ssize_t pen_charger_supported_show(const struct class *c,
+					  const struct class_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "1\n");
+}
+static CLASS_ATTR_RO(pen_charger_supported);
+
+static struct attribute *xiaomi_reverse_chg_attrs[] = {
+	&class_attr_reverse_chg_mode.attr,
+	&class_attr_reverse_chg_state.attr,
+	NULL,
+};
+
+const struct attribute_group xiaomi_reverse_chg_group = {
+	.attrs = xiaomi_reverse_chg_attrs,
+};
+
+static struct attribute *xiaomi_pen_chg_attrs[] = {
+	&class_attr_pen_charger_supported.attr,
+	&class_attr_pen_chg_mode.attr,
+	&class_attr_pen_chg_state.attr,
+	&class_attr_pen_mac.attr,
+	&class_attr_pen_soc.attr,
+	&class_attr_pen_hall3.attr,
+	&class_attr_pen_hall4.attr,
+	NULL,
+};
+
+const struct attribute_group xiaomi_pen_chg_group = {
+	.attrs = xiaomi_pen_chg_attrs,
+};
 
 static ssize_t rx_vout_show(const struct class *c,
 					const struct class_attribute *attr, char *buf)
@@ -5081,19 +5149,11 @@ static struct attribute *xiaomi_battery_class_attrs[] = {
 
 #if defined(CONFIG_MI_WIRELESS)
 	&class_attr_tx_mac.attr,
-	&class_attr_pen_mac.attr,
 	&class_attr_tx_iout.attr,
 	&class_attr_tx_vout.attr,
-	&class_attr_pen_soc.attr,
-	&class_attr_pen_hall3.attr,
-	&class_attr_pen_hall4.attr,
 	&class_attr_rx_cr.attr,
 	&class_attr_rx_cep.attr,
 	&class_attr_bt_state.attr,
-#if !defined(CONFIG_WIRELESS_REVERSE_CLOSE)
-	&class_attr_reverse_chg_mode.attr,
-	&class_attr_reverse_chg_state.attr,
-#endif
 	&class_attr_wireless_chip_fw.attr,
 	&class_attr_wls_bin.attr,
 	&class_attr_rx_vout.attr,
@@ -5207,25 +5267,6 @@ const struct attribute_group xiaomi_battery_class_group = {
 	.attrs = xiaomi_battery_class_attrs,
 };
 
-void generate_xm_charge_uvent(struct work_struct *work)
-{
-	struct battery_chg_dev *bcdev = container_of(work, struct battery_chg_dev, xm_prop_change_work.work);
-	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_WLS];
-	int prop_id, rc;
-
-	kobject_uevent_env(&bcdev->dev->kobj, KOBJ_CHANGE, NULL);
-
-	prop_id = get_property_id(pst, POWER_SUPPLY_PROP_PRESENT);
-	if (prop_id < 0)
-		return;
-	rc = read_property_id(bcdev, pst, prop_id);
-	if (rc < 0)
-		return;
-	bcdev->boost_mode = pst->prop[WLS_BOOST_EN];
-
-	return;
-}
-
 #define CHARGING_PERIOD_S		30
 void xm_charger_debug_info_print_work(struct work_struct *work)
 {
@@ -5323,112 +5364,99 @@ void xm_charger_debug_info_print_work(struct work_struct *work)
 
 }
 
-#define MAX_UEVENT_LENGTH 50
-static int add_xiaomi_uevent(const struct device *dev, struct kobj_uevent_env *env)
+#ifdef CONFIG_MI_WIRELESS
+static void add_pen_chg_uevent(struct battery_chg_dev *bcdev,
+			       struct kobj_uevent_env *env, char *buf)
 {
-	struct platform_device *pdev = container_of(dev, struct platform_device, dev);
-	struct battery_chg_dev *bcdev = platform_get_drvdata(pdev);
+	struct class *class = &bcdev->battery_class;
+	int soc;
 
-	char *prop_buf = NULL;
-	char uevent_string[MAX_UEVENT_LENGTH+1];
-#if defined(CONFIG_MI_WIRELESS)
-#if defined(CONFIG_MI_PEN_WIRELESS)
-	int val;
+	if (pen_hall3_show(class, NULL, buf) > 0)
+		add_uevent_var(env, "POWER_SUPPLY_PEN_HALL3=%s", buf);
+	if (pen_hall4_show(class, NULL, buf) > 0)
+		add_uevent_var(env, "POWER_SUPPLY_PEN_HALL4=%s", buf);
+	if (pen_soc_show(class, NULL, buf) > 0 &&
+	    !kstrtoint(buf, 10, &soc) && soc >= 0 && soc <= 100)
+		add_uevent_var(env, "POWER_SUPPLY_REVERSE_PEN_SOC=%d", min(soc + 1, 100));
+	if (pen_mac_show(class, NULL, buf) > 0)
+		add_uevent_var(env, "POWER_SUPPLY_PEN_MAC=%s", buf);
+}
 #endif
-#endif
+
+static void send_xiaomi_uevent(struct battery_chg_dev *bcdev)
+{
+	struct kobj_uevent_env *env;
+	char *prop_buf;
+
+	env = kzalloc(sizeof(*env), GFP_KERNEL);
+	if (!env)
+		return;
 	prop_buf = (char *)get_zeroed_page(GFP_KERNEL);
 	if (!prop_buf)
-		return 0;
+		goto free_env;
 
+	add_uevent_var(env, "DEVTYPE=dev_type_xiaomi_uevent");
 #if defined(CONFIG_MI_WIRELESS)
-#if !defined(CONFIG_WIRELESS_REVERSE_CLOSE)
-	reverse_chg_state_show( &(bcdev->battery_class), NULL, prop_buf);
-	snprintf(uevent_string, MAX_UEVENT_LENGTH, "POWER_SUPPLY_REVERSE_CHG_STATE=%s", prop_buf);
-	add_uevent_var(env, uevent_string);
-
-#if defined(CONFIG_MI_PEN_WIRELESS)
-	snprintf(uevent_string, MAX_UEVENT_LENGTH, "POWER_SUPPLY_REVERSE_PEN_CHG_STATE=%s", prop_buf);
-	add_uevent_var(env, uevent_string);
-
-	pen_hall3_show( &(bcdev->battery_class), NULL, prop_buf);
-	snprintf(uevent_string, MAX_UEVENT_LENGTH, "POWER_SUPPLY_PEN_HALL3=%s", prop_buf);
-	add_uevent_var(env, uevent_string);
-	pen_hall4_show( &(bcdev->battery_class), NULL, prop_buf);
-	snprintf(uevent_string, MAX_UEVENT_LENGTH, "POWER_SUPPLY_PEN_HALL4=%s", prop_buf);
-	add_uevent_var(env, uevent_string);
-
-	pen_soc_show( &(bcdev->battery_class), NULL, prop_buf);
-	if (!kstrtoint(prop_buf, 10, &val)) {
-		if (val != 0xff) {
-			// if(val < 100)
-			// 	val += 1;
-			snprintf(uevent_string, MAX_UEVENT_LENGTH, "POWER_SUPPLY_REVERSE_PEN_SOC=%d", val);
-			add_uevent_var(env, uevent_string);
+	if (bcdev->wireless_reverse_charging || bcdev->side_pen_charging) {
+		if (reverse_chg_state_show(&bcdev->battery_class, NULL, prop_buf) > 0) {
+			if (bcdev->wireless_reverse_charging)
+				add_uevent_var(env, "POWER_SUPPLY_REVERSE_CHG_STATE=%s", prop_buf);
+			if (bcdev->side_pen_charging)
+				add_uevent_var(env, "POWER_SUPPLY_REVERSE_PEN_CHG_STATE=%s", prop_buf);
 		}
+		/* Reading the shared mode also updates the transmitter wake hold. */
+		if (reverse_chg_mode_show(&bcdev->battery_class, NULL, prop_buf) > 0 &&
+		    bcdev->wireless_reverse_charging)
+			add_uevent_var(env, "POWER_SUPPLY_REVERSE_CHG_MODE=%s", prop_buf);
+		if (bcdev->side_pen_charging)
+			add_pen_chg_uevent(bcdev, env, prop_buf);
 	}
 
-	pen_mac_show( &(bcdev->battery_class), NULL, prop_buf);
-	snprintf(uevent_string, MAX_UEVENT_LENGTH, "POWER_SUPPLY_PEN_MAC=%s", prop_buf);
-	add_uevent_var(env, uevent_string);
+	if (tx_mac_show(&bcdev->battery_class, NULL, prop_buf) > 0)
+		add_uevent_var(env, "POWER_SUPPLY_TX_MAC=%s", prop_buf);
+	if (rx_cep_show(&bcdev->battery_class, NULL, prop_buf) > 0)
+		add_uevent_var(env, "POWER_SUPPLY_RX_CEP=%s", prop_buf);
+	if (rx_cr_show(&bcdev->battery_class, NULL, prop_buf) > 0)
+		add_uevent_var(env, "POWER_SUPPLY_RX_CR=%s", prop_buf);
+	if (wls_fw_state_show(&bcdev->battery_class, NULL, prop_buf) > 0)
+		add_uevent_var(env, "POWER_SUPPLY_WLS_FW_STATE=%s", prop_buf);
+	if (wls_car_adapter_show(&bcdev->battery_class, NULL, prop_buf) > 0)
+		add_uevent_var(env, "POWER_SUPPLY_WLS_CAR_ADAPTER=%s", prop_buf);
+	if (tx_adapter_show(&bcdev->battery_class, NULL, prop_buf) > 0)
+		add_uevent_var(env, "POWER_SUPPLY_TX_ADAPTER=%s", prop_buf);
 #endif
 
-	reverse_chg_mode_show( &(bcdev->battery_class), NULL, prop_buf);
-	snprintf(uevent_string, MAX_UEVENT_LENGTH, "POWER_SUPPLY_REVERSE_CHG_MODE=%s", prop_buf);
-	add_uevent_var(env, uevent_string);
-#endif
+	if (soc_decimal_show(&bcdev->battery_class, NULL, prop_buf) > 0)
+		add_uevent_var(env, "POWER_SUPPLY_SOC_DECIMAL=%s", prop_buf);
+	if (soc_decimal_rate_show(&bcdev->battery_class, NULL, prop_buf) > 0)
+		add_uevent_var(env, "POWER_SUPPLY_SOC_DECIMAL_RATE=%s", prop_buf);
+	if (shutdown_delay_show(&bcdev->battery_class, NULL, prop_buf) > 0)
+		add_uevent_var(env, "POWER_SUPPLY_SHUTDOWN_DELAY=%s", prop_buf);
+	if (quick_charge_type_show(&bcdev->battery_class, NULL, prop_buf) > 0)
+		add_uevent_var(env, "POWER_SUPPLY_QUICK_CHARGE_TYPE=%s", prop_buf);
+	if (connector_temp_show(&bcdev->battery_class, NULL, prop_buf) > 0)
+		add_uevent_var(env, "POWER_SUPPLY_CONNECTOR_TEMP=%s", prop_buf);
 
-	tx_mac_show( &(bcdev->battery_class), NULL, prop_buf);
-	snprintf(uevent_string, MAX_UEVENT_LENGTH, "POWER_SUPPLY_TX_MAC=%s", prop_buf);
-	add_uevent_var(env, uevent_string);
-
-
-
-	rx_cep_show( &(bcdev->battery_class), NULL, prop_buf);
-	snprintf(uevent_string, MAX_UEVENT_LENGTH, "POWER_SUPPLY_RX_CEP=%s", prop_buf);
-	add_uevent_var(env, uevent_string);
-
-	rx_cr_show( &(bcdev->battery_class), NULL, prop_buf);
-	snprintf(uevent_string, MAX_UEVENT_LENGTH, "POWER_SUPPLY_RX_CR=%s", prop_buf);
-	add_uevent_var(env, uevent_string);
-
-	wls_fw_state_show( &(bcdev->battery_class), NULL, prop_buf);
-	snprintf(uevent_string, MAX_UEVENT_LENGTH, "POWER_SUPPLY_WLS_FW_STATE=%s", prop_buf);
-	add_uevent_var(env, uevent_string);
-
-	wls_car_adapter_show( &(bcdev->battery_class), NULL, prop_buf);
-	snprintf(uevent_string, MAX_UEVENT_LENGTH, "POWER_SUPPLY_WLS_CAR_ADAPTER=%s", prop_buf);
-	add_uevent_var(env, uevent_string);
-
-	tx_adapter_show( &(bcdev->battery_class), NULL, prop_buf);
-	snprintf(uevent_string, MAX_UEVENT_LENGTH, "POWER_SUPPLY_TX_ADAPTER=%s", prop_buf);
-	add_uevent_var(env, uevent_string);
-#endif
-
-	soc_decimal_show( &(bcdev->battery_class), NULL, prop_buf);
-	snprintf(uevent_string, MAX_UEVENT_LENGTH, "POWER_SUPPLY_SOC_DECIMAL=%s", prop_buf);
-	add_uevent_var(env, uevent_string);
-
-	soc_decimal_rate_show( &(bcdev->battery_class), NULL, prop_buf);
-	snprintf(uevent_string, MAX_UEVENT_LENGTH, "POWER_SUPPLY_SOC_DECIMAL_RATE=%s", prop_buf);
-	add_uevent_var(env, uevent_string);
-
-	shutdown_delay_show( &(bcdev->battery_class), NULL, prop_buf);
-	snprintf(uevent_string, MAX_UEVENT_LENGTH, "POWER_SUPPLY_SHUTDOWN_DELAY=%s", prop_buf);
-	add_uevent_var(env, uevent_string);
-
-	quick_charge_type_show( &(bcdev->battery_class), NULL, prop_buf);
-	snprintf(uevent_string, MAX_UEVENT_LENGTH, "POWER_SUPPLY_QUICK_CHARGE_TYPE=%s", prop_buf);
-	add_uevent_var(env, uevent_string);
-
-	connector_temp_show( &(bcdev->battery_class), NULL, prop_buf);
-	snprintf(uevent_string, MAX_UEVENT_LENGTH, "POWER_SUPPLY_CONNECTOR_TEMP=%s", prop_buf);
-	add_uevent_var(env, uevent_string);
-
+	if (atomic_read(&bcdev->state) == PMIC_GLINK_STATE_UP)
+		kobject_uevent_env(&bcdev->dev->kobj, KOBJ_CHANGE, env->envp);
 	free_page((unsigned long)prop_buf);
-	return 0;
+free_env:
+	kfree(env);
 }
 
-struct device_type dev_type_xiaomi_uevent = {
-	.name = "dev_type_xiaomi_uevent",
-	.uevent = add_xiaomi_uevent,
-};
+void generate_xm_charge_uvent(struct work_struct *work)
+{
+	struct battery_chg_dev *bcdev = container_of(work, struct battery_chg_dev, xm_prop_change_work.work);
+	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_WLS];
+	int prop_id, rc;
+
+	send_xiaomi_uevent(bcdev);
+
+	prop_id = get_property_id(pst, POWER_SUPPLY_PROP_PRESENT);
+	if (prop_id < 0)
+		return;
+	rc = read_property_id(bcdev, pst, prop_id);
+	if (rc < 0)
+		return;
+	bcdev->boost_mode = pst->prop[WLS_BOOST_EN];
+}
