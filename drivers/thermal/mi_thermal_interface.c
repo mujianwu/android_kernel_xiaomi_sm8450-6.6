@@ -64,7 +64,6 @@ static int screen_light = 0;
 #if IS_ENABLED(CONFIG_HAVE_MULTI_SCREEN)
 static void *cookie_sec = NULL;
 static struct drm_panel *sec_panel;
-static int retry_count_sec = 10;
 #endif
 static int screen_last_status = 0;
 static void *cookie = NULL;
@@ -820,7 +819,7 @@ screen_state_for_thermal_callback(enum panel_event_notifier_tag tag,
 		default:
 			return;
 		}
-		printk(KERN_ERR "%s: %s, screen_light = %d, %s\n", __func__,
+		pr_debug("%s: %s, screen_light = %d, %s\n", __func__,
 		       get_screen_state_name(notification->notif_type),
 		       screen_light, board_sensor_temp);
 	}
@@ -839,7 +838,7 @@ screen_state_for_thermal_callback(enum panel_event_notifier_tag tag,
 		default:
 			return;
 		}
-		printk(KERN_ERR "%s: %s, sencondery_screen_light = %d, %s\n",
+		pr_debug("%s: %s, sencondery_screen_light = %d, %s\n",
 		       __func__,
 		       get_screen_state_name(notification->notif_type),
 		       screen_light, board_sensor_temp);
@@ -847,13 +846,11 @@ screen_state_for_thermal_callback(enum panel_event_notifier_tag tag,
 #endif
 	if (screen_light) {
 		screen_state = 1;
-		printk(KERN_ERR
-		       "%s: screen_light = %d, so screen_state = %d, %s\n",
+		pr_debug("%s: screen_light = %d, so screen_state = %d, %s\n",
 		       __func__, screen_light, screen_state, board_sensor_temp);
 	} else {
 		screen_state = 0;
-		printk(KERN_ERR
-		       "%s: screen_light = %d, so screen_state = %d, %s\n",
+		pr_debug("%s: screen_light = %d, so screen_state = %d, %s\n",
 		       __func__, screen_light, screen_state, board_sensor_temp);
 	}
 	if (screen_last_status != screen_state) {
@@ -862,69 +859,24 @@ screen_state_for_thermal_callback(enum panel_event_notifier_tag tag,
 	}
 }
 
-static int thermal_check_panel(struct device_node *np)
+static struct drm_panel *thermal_find_panel(struct device_node *np, const char *property)
 {
-	int i;
-	int count;
 	struct device_node *node;
 	struct drm_panel *panel;
+	int i, count;
 
-	count = of_count_phandle_with_args(np, "panel", NULL);
-	printk(KERN_ERR "%s: count of panel in node is: %d\n", __func__, count);
-	if (count <= 0) {
-#if IS_ENABLED(CONFIG_HAVE_MULTI_SCREEN)
-		goto find_sec_panel;
-#endif
-		goto out;
-	}
-
+	count = of_count_phandle_with_args(np, property, NULL);
 	for (i = 0; i < count; i++) {
-		node = of_parse_phandle(np, "panel", i);
-		printk(KERN_ERR "%s: try to add of node panel: %pOF\n", __func__,
-		       node);
+		node = of_parse_phandle(np, property, i);
+		if (!node)
+			continue;
 		panel = of_drm_find_panel(node);
 		of_node_put(node);
-		if (!IS_ERR(panel)) {
-			prim_panel = panel;
-			break;
-		} else {
-			prim_panel = NULL;
-		}
+		if (!IS_ERR_OR_NULL(panel))
+			return panel;
 	}
-	if (PTR_ERR(prim_panel) == -EPROBE_DEFER) {
-		pr_err("%s ERROR: Cannot fine prim_panel of node!", __func__);
-	}
-	printk(KERN_ERR
-	       "%s: count of panel in node PTR_ERR_prim_panel  is: %ld\n",
-	       __func__, PTR_ERR(prim_panel));
-#if IS_ENABLED(CONFIG_HAVE_MULTI_SCREEN)
-find_sec_panel:
-	count = of_count_phandle_with_args(np, "panel1", NULL);
-	printk(KERN_ERR "%s: count of panel1 in node is: %d\n", __func__,
-	       count);
-	if (count <= 0) {
-		goto out;
-	}
-	for (i = 0; i < count; i++) {
-		node = of_parse_phandle(np, "panel1", i);
-		printk(KERN_ERR "%s: try to add of node panel1: %s\n", __func__,
-		       node);
-		panel = of_drm_find_panel(node);
-		of_node_put(node);
-		if (!IS_ERR(panel)) {
-			sec_panel = panel;
-			break;
-		}
-	}
-	if (PTR_ERR(sec_panel) == -EPROBE_DEFER) {
-		pr_err("%s ERROR: Cannot fine sec_panel of node!", __func__);
-	}
-	printk(KERN_ERR
-	       "%s: count of panel1 in node PTR_ERR_sec_panel  is: %d\n",
-	       __func__, PTR_ERR(sec_panel));
-#endif
-out:
-	return 0;
+
+	return NULL;
 }
 
 static void create_thermal_message_node(void)
@@ -997,63 +949,50 @@ static void screen_state_check(struct work_struct *work)
 #if defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL)
 	struct device_node *node;
 	void *pvt_data = NULL;
-	int error = 0;
 	static int retry_count = 10;
+	bool retry = false;
 
 	node = of_find_node_by_name(NULL, "thermal-screen");
 	if (!node) {
-		pr_err("%s ERROR: Cannot find node with panel!", __func__);
+		pr_err("Cannot find thermal-screen node\n");
 		return;
 	}
 
-	error = thermal_check_panel(node);
-	if (prim_panel) {
-		if (!cookie) {
+	if (!cookie) {
+		prim_panel = thermal_find_panel(node, "panel");
+		if (prim_panel)
 			cookie = panel_event_notifier_register(
 				PANEL_EVENT_NOTIFICATION_PRIMARY,
 				PANEL_EVENT_NOTIFIER_CLIENT_THERMAL, prim_panel,
 				screen_state_for_thermal_callback, pvt_data);
-			if (IS_ERR(cookie))
-				printk(KERN_ERR
-				       "%s:Failed to register for prim_panel events\n",
-				       __func__);
-			else
-				printk(KERN_ERR
-				       "%s:prim_panel_event_notifier_register register succeed\n",
-				       __func__);
+		if (IS_ERR_OR_NULL(cookie)) {
+			cookie = NULL;
+			retry = true;
 		}
-	} else if (retry_count > 0) {
-		printk(KERN_ERR
-		       "%s:prim_panel is NULL Failed to register for panel events\n",
-		       __func__);
-		retry_count--;
-		queue_delayed_work(screen_state_wq, &screen_state_dw, 5 * HZ);
 	}
 #if IS_ENABLED(CONFIG_HAVE_MULTI_SCREEN)
-	if (sec_panel) {
-		if (!cookie_sec) {
+	if (!cookie_sec && of_property_present(node, "panel1")) {
+		sec_panel = thermal_find_panel(node, "panel1");
+		if (sec_panel)
 			cookie_sec = panel_event_notifier_register(
 				PANEL_EVENT_NOTIFICATION_SECONDARY,
 				PANEL_EVENT_NOTIFIER_CLIENT_THERMAL_SECOND,
-				sec_panel, screen_state_for_thermal_callback,
-				pvt_data);
-			if (IS_ERR(cookie_sec))
-				printk(KERN_ERR
-				       "%s:Failed to register for sec_panel events\n",
-				       __func__);
-			else
-				printk(KERN_ERR
-				       "%s:sec_panel_event_notifier_register register succeed\n",
-				       __func__);
+				sec_panel, screen_state_for_thermal_callback, pvt_data);
+		if (IS_ERR_OR_NULL(cookie_sec)) {
+			cookie_sec = NULL;
+			retry = true;
 		}
-	} else if (retry_count_sec > 0) {
-		printk(KERN_ERR
-		       "%s:sec_panel is NULL Failed to register for panel events\n",
-		       __func__);
-		retry_count_sec--;
-		queue_delayed_work(screen_state_wq, &screen_state_dw, 5 * HZ);
 	}
 #endif
+	of_node_put(node);
+	if (retry) {
+		if (retry_count > 0) {
+			retry_count--;
+			queue_delayed_work(screen_state_wq, &screen_state_dw, 5 * HZ);
+		} else {
+			pr_err("Failed to bind thermal panel notifier after retries\n");
+		}
+	}
 #endif
 }
 
@@ -1098,7 +1037,7 @@ static void __exit mi_thermal_interface_exit(void)
 		destroy_workqueue(screen_state_wq);
 	}
 
-	if (prim_panel && !IS_ERR(cookie)) {
+	if (!IS_ERR_OR_NULL(cookie)) {
 		panel_event_notifier_unregister(cookie);
 	} else {
 		printk(KERN_ERR
@@ -1106,7 +1045,7 @@ static void __exit mi_thermal_interface_exit(void)
 		       __func__);
 	}
 #if IS_ENABLED(CONFIG_HAVE_MULTI_SCREEN)
-	if (sec_panel && !IS_ERR(cookie_sec)) {
+	if (!IS_ERR_OR_NULL(cookie_sec)) {
 		panel_event_notifier_unregister(cookie_sec);
 	} else {
 		printk(KERN_ERR "%s:sec_panel_event_notifier_unregister falt\n",
