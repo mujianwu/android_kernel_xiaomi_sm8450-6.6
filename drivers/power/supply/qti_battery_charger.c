@@ -970,6 +970,13 @@ int wls_psy_get_prop(struct power_supply *psy,
 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_WLS];
 	int prop_id, rc;
 
+	/* The supply role is local. There is no SCOPE opcode in the ADSP ABI. */
+	if (prop == POWER_SUPPLY_PROP_SCOPE) {
+		pval->intval = (bcdev->side_pen_charging && !bcdev->wireless_reverse_charging) ?
+			POWER_SUPPLY_SCOPE_DEVICE : POWER_SUPPLY_SCOPE_SYSTEM;
+		return 0;
+	}
+
 	pval->intval = -ENODATA;
 
 	if (prop == POWER_SUPPLY_PROP_PRESENT) {
@@ -1011,6 +1018,7 @@ static int wls_psy_prop_is_writeable(struct power_supply *psy,
 }
 
 static enum power_supply_property wls_props[] = {
+	POWER_SUPPLY_PROP_SCOPE,
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_VOLTAGE_MAX,
@@ -1039,6 +1047,7 @@ static const struct power_supply_desc wls_psy_desc = {
 };
 
 static enum power_supply_property wls_props_waipio[] = {
+	POWER_SUPPLY_PROP_SCOPE,
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_VOLTAGE_MAX,
@@ -1140,6 +1149,12 @@ int usb_psy_get_prop(struct power_supply *psy,
 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_USB];
 	int prop_id, rc;
 
+	/* The supply role is local. There is no SCOPE opcode in the ADSP ABI. */
+	if (prop == POWER_SUPPLY_PROP_SCOPE) {
+		pval->intval = POWER_SUPPLY_SCOPE_SYSTEM;
+		return 0;
+	}
+
 	pval->intval = -ENODATA;
 
 	prop_id = get_property_id(pst, prop);
@@ -1205,6 +1220,7 @@ static int usb_psy_prop_is_writeable(struct power_supply *psy,
 }
 
 static enum power_supply_property usb_props[] = {
+	POWER_SUPPLY_PROP_SCOPE,
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_VOLTAGE_MAX,
@@ -1430,6 +1446,12 @@ static int battery_psy_get_prop(struct power_supply *psy,
 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
 	int prop_id, rc;
 
+	/* The supply role is local. There is no SCOPE opcode in the ADSP ABI. */
+	if (prop == POWER_SUPPLY_PROP_SCOPE) {
+		pval->intval = POWER_SUPPLY_SCOPE_SYSTEM;
+		return 0;
+	}
+
 	pval->intval = -ENODATA;
 
 	/*
@@ -1553,6 +1575,7 @@ static int battery_psy_prop_is_writeable(struct power_supply *psy,
 }
 
 static enum power_supply_property battery_props[] = {
+	POWER_SUPPLY_PROP_SCOPE,
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_PRESENT,
@@ -1596,6 +1619,7 @@ static const struct power_supply_desc batt_psy_desc = {
 };
 
 static enum power_supply_property battery_props_waipio[] = {
+	POWER_SUPPLY_PROP_SCOPE,
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_PRESENT,
