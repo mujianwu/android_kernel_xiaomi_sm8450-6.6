@@ -2903,7 +2903,7 @@ static void screen_state_for_charge_callback(enum panel_event_notifier_tag notif
 				      blank_state) < 0)
 			pr_err("%s blank state notify fail\n", __func__);
 #endif /* !CONFIG_MI_CHARGER_M81 */
-		printk(KERN_ERR "%s, primary blank_state = %d\n", __func__, blank_state);
+		pr_debug("%s, primary blank_state = %d\n", __func__, blank_state);
 		if (!bcdev->support_soc_update || bcdev->support_screen_update)
 			schedule_work(&bcdev->notify_blankstate_work);
 	} else if(notifier_tag == PANEL_EVENT_NOTIFICATION_SECONDARY) {
@@ -2920,7 +2920,7 @@ static void screen_state_for_charge_callback(enum panel_event_notifier_tag notif
 			default:
 				return;
 		}
-		printk(KERN_ERR "%s, second blank_state = %d\n", __func__, sec_blank_state);
+		pr_debug("%s, second blank_state = %d\n", __func__, sec_blank_state);
 		if (!bcdev->support_soc_update || bcdev->support_screen_update)
 			schedule_work(&bcdev->notify_blankstate_work);
 	}
@@ -2934,12 +2934,11 @@ static void notify_blankstate_changed_work(struct work_struct *work)
 	int rc;
 	int state;
 	state = blank_state & sec_blank_state;
-	printk(KERN_ERR "%s:write BLANK_STATE = %d,blank_state =%d,sec_blank_state =%d\n", __func__,state,blank_state,sec_blank_state);
+	pr_debug("%s:write BLANK_STATE = %d,blank_state =%d,sec_blank_state =%d\n", __func__,state,blank_state,sec_blank_state);
 	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
 				XM_PROP_FB_BLANK_STATE, state);
-	if(rc < 0)
-		printk(KERN_ERR "%s:write BLANK_STATE failed\n", __func__);
-	printk(KERN_ERR "%s:write BLANK_STATE sucdess\n", __func__);
+	if (rc < 0)
+		pr_err("Blank state update failed: %d\n", rc);
 
 }
 static void qti_battery_register_panel_notifier_work(struct work_struct *work)
@@ -2956,6 +2955,7 @@ static void qti_battery_register_panel_notifier_work(struct work_struct *work)
 	}
 
 	error = charge_check_panel(node);
+	of_node_put(node);
 	if (error == -EPROBE_DEFER)
 		pr_err("%s ERROR: Cannot fine panel of node!", __func__);
 
@@ -2963,11 +2963,10 @@ static void qti_battery_register_panel_notifier_work(struct work_struct *work)
 		cookie = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_PRIMARY,
 				PANEL_EVENT_NOTIFIER_CLIENT_CHARGE, active_panel,
 				screen_state_for_charge_callback, (void *)pvt_data);
-		pr_err("ERROR: cookie:%p", cookie);
 		if (IS_ERR(cookie))
 			printk(KERN_ERR "%s:Failed to register for panel events\n", __func__);
 		else
-			printk(KERN_ERR "%s:panel_event_notifier_register register succeed\n", __func__);
+			pr_debug("%s:panel_event_notifier_register register succeed\n", __func__);
 	} else if(retry_count > 0){
 		printk(KERN_ERR "%s:active_panel is NULL Failed to register for panel events\n", __func__);
 		retry_count--;
@@ -3015,6 +3014,7 @@ static void qti_battery_register_panel_sec_notifier_work(struct work_struct *wor
 	}
 
 	error = charge_check_panel_sec(node);
+	of_node_put(node);
 	if (error == -EPROBE_DEFER)
 		pr_err("%s ERROR: Cannot fine panel of node!", __func__);
 
@@ -3022,7 +3022,6 @@ static void qti_battery_register_panel_sec_notifier_work(struct work_struct *wor
 		cookie1 = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_SECONDARY,
 				PANEL_EVENT_NOTIFIER_CLIENT_CHARGE_SECOND, active_panel_sec,
 				screen_state_for_charge_callback, (void *)pvt_data);
-		pr_err("ERROR: cookie1:%p", cookie1);
 		if (IS_ERR(cookie1))
 			printk(KERN_ERR "%s:Failed to register for second panel events\n", __func__);
 		else
@@ -3359,6 +3358,24 @@ static int battery_chg_remove(struct platform_device *pdev)
 	if (bcdev->notifier_cookie)
 		panel_event_notifier_unregister(bcdev->notifier_cookie);
 
+#if defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL)
+	/* Stop late registration before unregistering callbacks that queue work. */
+	cancel_delayed_work_sync(&bcdev->panel_notify_register_work);
+	if (bcdev->support_dual_panel)
+		cancel_delayed_work_sync(&bcdev->panel_sec_notify_register_work);
+	if (!IS_ERR_OR_NULL(cookie))
+		panel_event_notifier_unregister(cookie);
+	if (!IS_ERR_OR_NULL(cookie1))
+		panel_event_notifier_unregister(cookie1);
+	cookie = cookie1 = NULL;
+	active_panel = active_panel_sec = NULL;
+	cancel_work_sync(&bcdev->notify_blankstate_work);
+#endif
+#if defined(CONFIG_BQ_FG_UPDATE)
+	cancel_delayed_work_sync(&bcdev->batt_update_work);
+#endif
+	cancel_delayed_work_sync(&bcdev->charger_debug_info_print_work);
+	cancel_work_sync(&bcdev->current_battery_level_notifier_work);
 	cancel_delayed_work_sync(&bcdev->xm_prop_change_work);
 	cancel_work_sync(&bcdev->pen_notifier_work);
 	device_init_wakeup(bcdev->dev, false);
@@ -3371,20 +3388,7 @@ static int battery_chg_remove(struct platform_device *pdev)
 	unregister_reboot_notifier(&bcdev->reboot_notifier);
 	unregister_reboot_notifier(&bcdev->shutdown_notifier);
 
-#if defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL)
-	if (active_panel && !IS_ERR(cookie)) {
-		panel_event_notifier_unregister(cookie);
-	} else {
-		printk(KERN_ERR "%s:main panel_event_notifier_unregister falt\n", __func__);
-	}
-	if(bcdev->support_dual_panel) {
-		if(active_panel_sec && !IS_ERR(cookie1)) {
-			panel_event_notifier_unregister(cookie1);
-		} else {
-			printk(KERN_ERR "%s:flip panel_event_notifier_unregister falt\n", __func__);
-		}
-	}
-#endif
+
 
 	return 0;
 }
