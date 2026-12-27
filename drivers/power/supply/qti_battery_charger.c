@@ -1647,6 +1647,10 @@ static enum power_supply_property battery_props_waipio[] = {
 };
 
 static const struct power_supply_desc batt_psy_desc_waipio = {
+#if defined(CONFIG_BQ_FUEL_GAUGE)
+	/* The Xiaomi gauge installs its own tripless zone below. */
+	.no_thermal		= true,
+#endif
 	.name			= "battery",
 	.type			= POWER_SUPPLY_TYPE_BATTERY,
 	.properties		= battery_props_waipio,
@@ -1692,8 +1696,11 @@ static int power_supply_read_temp(struct thermal_zone_device *tzd,
 	if(delta < 10000 && !first_init){
 		batt_temp = last_temp;
 	} else {
-		if(bcdev->support_soc_update != true)
+		if (!bcdev->support_soc_update) {
 			rc = read_property_id(bcdev, pst, XM_PROP_THERMAL_TEMP);
+			if (rc < 0)
+				return rc;
+		}
 		batt_temp = pst->prop[XM_PROP_THERMAL_TEMP];
 		last_read_time = time_now;
 		first_init = 0;
@@ -1702,7 +1709,7 @@ static int power_supply_read_temp(struct thermal_zone_device *tzd,
 	*temp = batt_temp * 100;
 	if( batt_temp!= last_temp) {
 		last_temp = batt_temp;
-		pr_err("batt_thermal temp:%d ,delta:%lld rc=%d\n",batt_temp,delta, rc);
+		pr_debug("batt_thermal temp:%d ,delta:%lld rc=%d\n",batt_temp,delta, rc);
 	}
 	return 0;
 }
@@ -1734,6 +1741,14 @@ static int battery_chg_init_psy(struct battery_chg_dev *bcdev)
 #if defined(CONFIG_BQ_FUEL_GAUGE)
 	psy->tzd = thermal_tripless_zone_device_register(psy->desc->name,
 					psy, &psy_tzd_ops, NULL);
+	if (IS_ERR(psy->tzd))
+		return dev_err_probe(bcdev->dev, PTR_ERR(psy->tzd),
+				     "Cannot register battery thermal zone\n");
+
+	rc = thermal_zone_device_enable(psy->tzd);
+	if (rc)
+		return dev_err_probe(bcdev->dev, rc,
+				     "Cannot enable battery thermal zone\n");
 #endif
 
 	bcdev->psy_list[PSY_TYPE_USB].psy =
@@ -2820,8 +2835,11 @@ static void xm_batt_update_work(struct work_struct *work)
 	if (state)
 		interval = BATT_UPDATE_PERIOD_20S;
 
-	pr_err("batt_update_work: batt_temp:%d blank_state:%d\n",
-		pst->prop[XM_PROP_THERMAL_TEMP] * 100, state);
+	if (rc < 0)
+		pr_err_ratelimited("Battery temperature refresh failed: %d\n", rc);
+	else
+		pr_debug("batt_update_work: batt_temp:%d blank_state:%d\n",
+			 pst->prop[XM_PROP_THERMAL_TEMP] * 100, state);
 	schedule_delayed_work(&bcdev->batt_update_work, interval * HZ);
 }
 #endif
